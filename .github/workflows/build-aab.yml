@@ -1,0 +1,110 @@
+name: Build AAB
+
+# Signed release bundle for Play upload. Triggered by hand so a build only
+# happens when someone asks for one.
+on:
+  workflow_dispatch:
+
+# The bundle is published as a release asset as well as an artifact, so a
+# download link outlives the 90-day artifact retention.
+permissions:
+  contents: write
+
+concurrency:
+  group: build-aab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Signed release bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # AGP 9.x + Gradle 9.3.x need a modern JDK; 21 is the safest common choice.
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # The repository has gradle-wrapper.properties but no gradlew script or
+      # gradle-wrapper.jar, so Gradle is provisioned here instead of via ./gradlew.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+          cache-read-only: false
+
+      # my-upload-key.jks is gitignored, so it is restored from repository
+      # secrets before the Gradle build reads it. app/build.gradle.kts expects
+      # the key at $KEYSTORE_PATH with alias "upload".
+      - name: Restore upload keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is missing. An AAB for Play must be upload-signed, not debug-signed."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          test -s my-upload-key.jks || { echo "::error::Decoded keystore is empty."; exit 1; }
+          keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload > /dev/null
+          echo "Keystore restored and readable."
+
+      - name: Show toolchain versions
+        run: |
+          gradle --version
+          java -version
+          echo "SDK root: ${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+
+      - name: Build release app bundle
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle bundleRelease --stacktrace
+
+      - name: Verify signing certificate
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          keytool -printcert -jarfile app/build/outputs/bundle/release/app-release.aab \
+            | grep -E "Owner|SHA1|SHA256" || echo "::warning::Could not read the signing certificate."
+
+      - name: Collect bundle
+        id: bundle
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/.*versionName *= *"\(.*\)"/\1/p' app/build.gradle.kts | head -n 1)
+          VERSION=${VERSION:-1.0}
+          NAME="AnyFiles-${VERSION}-release.aab"
+          cp app/build/outputs/bundle/release/app-release.aab "$NAME"
+          ls -lh "$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyfiles-release-aab
+          path: ${{ steps.bundle.outputs.name }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish AAB as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="aab-${{ steps.bundle.outputs.version }}"
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" \
+            --title "AnyFiles ${{ steps.bundle.outputs.version }} (signed AAB)" \
+            --notes "Signed Android App Bundle for Play upload."
+          gh release upload "$TAG" "${{ steps.bundle.outputs.name }}" --clobber
+          gh release view "$TAG" --json url -q .url
