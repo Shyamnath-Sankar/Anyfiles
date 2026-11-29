@@ -1,0 +1,68 @@
+<resources>
+    <string name="app_name">AnyFiles</string>
+    <string name="app_tagline">Document Viewer &amp; Editor</string>
+
+    <!-- Navigation -->
+    <string name="nav_library">Library</string>
+    <string name="nav_collections">Collections</string>
+    <string name="nav_favorites">Favorites</string>
+
+    <!-- Library Actions -->
+    <string name="action_open_file">Open File</string>
+    <string name="action_new_document">New Document</string>
+    <string name="action_search_hint">Search documents, tags, formats…</string>
+    <string name="action_search_in_doc">Search in document…</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_done">Done</string>
+    <string name="action_save">Save</string>
+    <string name="action_save_as">Save As</string>
+    <string name="action_discard">Discard</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_create">Create</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_redo">Redo</string>
+
+    <!-- Formats -->
+    <string name="filter_all">All</string>
+    <string name="format_pdf">PDF</string>
+    <string name="format_docx">DOCX</string>
+    <string name="format_pptx">PPTX</string>
+    <string name="format_xlsx">XLSX</string>
+    <string name="format_csv">CSV</string>
+
+    <!-- Empty States & Dialogs -->
+    <string name="empty_library_title">Your workspace is ready</string>
+    <string name="empty_library_subtitle">Open a PDF, Word, PowerPoint, Excel, or CSV file from your device, or create a blank file below.</string>
+    <string name="empty_favorites_title">No starred documents yet</string>
+    <string name="empty_favorites_subtitle">Star important documents or bookmark pages and slides for quick return.</string>
+    <string name="empty_collections_title">Organize your library</string>
+    <string name="empty_collections_subtitle">Create folder collections and custom tags to group related files.</string>
+    <string name="unsaved_changes_title">Unsaved changes</string>
+    <string name="unsaved_changes_message">Save your edits to this document before leaving?</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_search">Search</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="cd_toggle_theme">Switch reading theme</string>
+    <string name="cd_toggle_favorite">Toggle favorite</string>
+    <string name="cd_bookmark">Bookmark position</string>
+    <string name="cd_more_options">More options</string>
+    <string name="cd_zoom_in">Zoom in</string>
+    <string name="cd_zoom_out">Zoom out</string>
+    <string name="cd_add_document">Open or create document</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_skip">Skip</string>
+    <string name="onboarding_continue">Continue</string>
+    <string name="onboarding_get_started">Get Started</string>
+    <string name="onboarding_open_file_now">Open a File Now</string>
+    <string name="onboarding_title_1">Every Document,\nOne Clean Studio</string>
+    <string name="onboarding_body_1">View and organize PDF, Word, PowerPoint, Excel, and CSV files in a fast, modern workspace built for clarity.</string>
+    <string name="onboarding_title_2">Edit, Annotate\n&amp; Calculate Live</string>
+    <string name="onboarding_body_2">Draw on PDFs, format Word documents, design slides, and evaluate spreadsheet formulas—then save or export anytime.</string>
+    <string name="onboarding_title_3">100% Private\n&amp; Always Offline</string>
+    <string name="onboarding_body_3">Your files stay strictly on your device with zero sign-in. Enjoy Night &amp; Sepia reading modes, tags, and instant resume.</string>
+</resources>

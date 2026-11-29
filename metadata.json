@@ -1,0 +1,6 @@
+{
+  "name": "AnyFiles",
+  "description": "Offline-first Android document viewer and editor for PDF, DOCX, PPTX, XLSX, and CSV files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
