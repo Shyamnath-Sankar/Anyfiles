@@ -280,8 +280,8 @@ private fun SourceCodeEditorPane(
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .widthIn(max = 820.dp)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .widthIn(max = 960.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         shape = RoundedCornerShape(10.dp),
         color = readerColors.pageSurface,
         border = BorderStroke(1.dp, readerColors.rule)
@@ -344,8 +344,8 @@ private fun ReadOnlyLineNumberedPane(
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .widthIn(max = 820.dp)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .widthIn(max = 960.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         shape = RoundedCornerShape(10.dp),
         color = readerColors.pageSurface,
         border = BorderStroke(1.dp, readerColors.rule)
@@ -425,8 +425,8 @@ private fun HtmlSafePreviewPane(
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .widthIn(max = 820.dp)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .widthIn(max = 960.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -473,8 +473,8 @@ private fun MarkdownNativePreviewPane(
     Surface(
         modifier = Modifier
             .fillMaxSize()
-            .widthIn(max = 780.dp)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .widthIn(max = 940.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         shape = RoundedCornerShape(10.dp),
         color = readerColors.pageSurface,
         border = BorderStroke(1.dp, readerColors.rule)

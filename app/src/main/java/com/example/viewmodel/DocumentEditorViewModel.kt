@@ -320,7 +320,13 @@ class DocumentEditorViewModel(
                 model.sheets.forEachIndexed { sIdx, sheet ->
                     sheet.rows.forEachIndexed { rIdx, row ->
                         row.forEachIndexed { cIdx, raw ->
-                            val disp = FormulaEvaluator.evaluateDisplayValue(raw, sheet.rows)
+                            val disp = FormulaEvaluator.evaluateDisplayValue(
+                                rawValue = raw,
+                                rows = sheet.rows,
+                                rowIndex = rIdx,
+                                colIndex = cIdx,
+                                cachedValues = sheet.cachedFormulaValues
+                            )
                             if (raw.lowercase().contains(q) || disp.lowercase().contains(q)) {
                                 results.add(
                                     SearchMatch(
@@ -460,6 +466,29 @@ class DocumentEditorViewModel(
         updatedPages[pageIndex] = target.copy(textBlocks = target.textBlocks + newBlock)
         applyMutation(model.copy(pages = updatedPages))
         return newBlock.id
+    }
+
+    fun updatePdfTextBlockStyle(
+        pageIndex: Int,
+        blockId: String,
+        fontSizeDeltaRatio: Float = 0f,
+        toggleBold: Boolean = false
+    ) {
+        val model = currentModel() as? PdfDocModel ?: return
+        if (pageIndex !in model.pages.indices) return
+        val target = model.pages[pageIndex]
+        val updatedBlocks = target.textBlocks.map { block ->
+            if (block.id == blockId) {
+                block.copy(
+                    fontSizeRatio = (block.fontSizeRatio + fontSizeDeltaRatio).coerceIn(0.012f, 0.095f),
+                    isBold = if (toggleBold) !block.isBold else block.isBold,
+                    isModified = true
+                )
+            } else block
+        }
+        val updatedPages = model.pages.toMutableList()
+        updatedPages[pageIndex] = target.copy(textBlocks = updatedBlocks)
+        applyMutation(model.copy(pages = updatedPages))
     }
 
     fun deletePdfTextBlock(pageIndex: Int, blockId: String) {
@@ -686,8 +715,9 @@ class DocumentEditorViewModel(
         while (targetRow.size <= col) targetRow.add("")
         targetRow[col] = value
         newRows[row] = targetRow
+        val updatedCache = sheet.cachedFormulaValues - (row to col)
         val updatedSheets = model.sheets.toMutableList().apply {
-            this[model.activeSheetIndex] = sheet.copy(rows = newRows)
+            this[model.activeSheetIndex] = sheet.copy(rows = newRows, cachedFormulaValues = updatedCache)
         }
         applyMutation(model.copy(sheets = updatedSheets))
     }
@@ -814,6 +844,22 @@ class DocumentEditorViewModel(
         val nextIdx = model.activeSheetIndex.coerceAtMost(updatedSheets.lastIndex)
         applyMutation(model.copy(sheets = updatedSheets, activeSheetIndex = nextIdx))
         setCurrentUnitIndex(nextIdx)
+    }
+
+    fun duplicateActiveSheet() {
+        val model = currentModel() as? SpreadsheetDocModel ?: return
+        if (model.isCsv) return
+        val current = model.activeSheet
+        val copySheet = SheetData(
+            name = "${current.name} Copy",
+            rows = current.rows.map { it.toList() },
+            treatFirstRowAsHeader = current.treatFirstRowAsHeader
+        )
+        val insertIdx = (model.activeSheetIndex + 1).coerceAtMost(model.sheets.size)
+        val updatedSheets = model.sheets.toMutableList().apply { add(insertIdx, copySheet) }
+        applyMutation(model.copy(sheets = updatedSheets, activeSheetIndex = insertIdx))
+        setCurrentUnitIndex(insertIdx)
+        _uiState.update { it.copy(snackbarMessage = "Duplicated sheet as ${copySheet.name}") }
     }
 
     private fun compareByCell(

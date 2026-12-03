@@ -33,7 +33,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        captureIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            captureIncomingIntent(intent)
+        }
 
         setContent {
             FolioApp(

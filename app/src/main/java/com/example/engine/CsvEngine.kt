@@ -2,20 +2,20 @@ package com.example.engine
 
 import com.example.data.model.SheetData
 import com.example.data.model.SpreadsheetDocModel
-import java.io.BufferedReader
 import java.io.InputStream
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.nio.charset.Charset
 
 object CsvEngine {
 
     fun parse(inputStream: InputStream, sheetName: String = "CSV Data"): SpreadsheetDocModel {
-        val rawText = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { it.readText() }
-            .removePrefix("\uFEFF")
+        val bytes = inputStream.readBytes()
+        val rawText = decodeTextWithBom(bytes)
 
         val delimiter = detectDelimiter(rawText)
-        val rows = parseRfc4180(rawText, delimiter)
+        val rawRows = parseRfc4180(rawText, delimiter)
+        val rows = trimTrailingBlankRows(rawRows)
         val maxCols = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
         val normalizedRows = if (rows.isEmpty()) {
             listOf(listOf("Column 1", "Column 2", "Column 3"), listOf("", "", ""))
@@ -50,6 +50,33 @@ object CsvEngine {
         }
     }
 
+    private fun decodeTextWithBom(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val charset: Charset = when {
+            bytes.size >= 3 &&
+                bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte() -> Charsets.UTF_8
+            bytes.size >= 2 &&
+                bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            bytes.size >= 2 &&
+                bytes[0] == 0xFE.toByte() &&
+                bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            else -> Charsets.UTF_8
+        }
+        return String(bytes, charset).removePrefix("\uFEFF")
+    }
+
+    private fun trimTrailingBlankRows(rows: List<List<String>>): List<List<String>> {
+        if (rows.isEmpty()) return emptyList()
+        var end = rows.lastIndex
+        while (end > 0 && rows[end].all { it.isBlank() }) {
+            end--
+        }
+        return rows.subList(0, end + 1)
+    }
+
     private fun escapeField(value: String, delimiter: Char): String {
         val needsQuoting = value.contains(delimiter) ||
             value.contains('"') ||
@@ -59,18 +86,43 @@ object CsvEngine {
         return "\"${value.replace("\"", "\"\"")}\""
     }
 
-    private fun detectDelimiter(text: String): Char {
-        val firstLine = text.lineSequence().firstOrNull { it.isNotBlank() } ?: return ','
-        val candidates = listOf(',', ';', '\t')
-        return candidates.maxByOrNull { delim ->
-            var inQuotes = false
-            var count = 0
-            for (ch in firstLine) {
-                if (ch == '"') inQuotes = !inQuotes
-                else if (!inQuotes && ch == delim) count++
+    /**
+     * Evaluates up to 12 non-blank lines for delimiter consistency rather than only line 1,
+     * preventing commas inside a single title row from mis-detecting semicolon or tab CSVs.
+     */
+    internal fun detectDelimiter(text: String): Char {
+        val sampleLines = text.lineSequence().filter { it.isNotBlank() }.take(12).toList()
+        if (sampleLines.isEmpty()) return ','
+        val candidates = listOf(',', ';', '\t', '|')
+
+        var bestDelim = ','
+        var bestScore = -1.0
+
+        for (delim in candidates) {
+            val counts = sampleLines.map { line -> countUnquotedDelimiter(line, delim) }
+            val positive = counts.filter { it > 0 }
+            if (positive.isEmpty()) continue
+            val mode = positive.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: 0
+            val consistentLines = counts.count { it == mode }
+            val consistencyRatio = consistentLines.toDouble() / sampleLines.size.toDouble()
+            // Reward consistent multi-column delimiters strongly
+            val score = mode * 2.0 + consistencyRatio * 10.0
+            if (score > bestScore) {
+                bestScore = score
+                bestDelim = delim
             }
-            count
-        }?.takeIf { delim -> firstLine.contains(delim) } ?: ','
+        }
+        return bestDelim
+    }
+
+    private fun countUnquotedDelimiter(line: String, delim: Char): Int {
+        var inQuotes = false
+        var count = 0
+        for (ch in line) {
+            if (ch == '"') inQuotes = !inQuotes
+            else if (!inQuotes && ch == delim) count++
+        }
+        return count
     }
 
     private fun parseRfc4180(text: String, delimiter: Char): List<List<String>> {
@@ -98,7 +150,13 @@ object CsvEngine {
                 }
             } else {
                 when (ch) {
-                    '"' -> inQuotes = true
+                    '"' -> {
+                        if (field.isEmpty()) {
+                            inQuotes = true
+                        } else {
+                            field.append(ch)
+                        }
+                    }
                     delimiter -> {
                         currentRow.add(field.toString())
                         field.setLength(0)

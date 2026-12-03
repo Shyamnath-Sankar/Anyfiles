@@ -231,13 +231,24 @@ data class PdfDocModel(
 
 // --- DOCX ---
 
+enum class DocTextAlign { START, CENTER, END, JUSTIFY }
+
+data class DocTextRun(
+    val text: String,
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false,
+    val isUnderline: Boolean = false,
+    val colorHex: String? = null
+)
+
 sealed interface DocBlock {
     val id: String
 
     data class Heading(
         override val id: String = UUID.randomUUID().toString(),
         val level: Int = 1, // 1, 2, 3
-        val text: String = ""
+        val text: String = "",
+        val alignment: DocTextAlign = DocTextAlign.START
     ) : DocBlock
 
     data class Paragraph(
@@ -245,18 +256,24 @@ sealed interface DocBlock {
         val text: String = "",
         val isBold: Boolean = false,
         val isItalic: Boolean = false,
-        val isUnderline: Boolean = false
+        val isUnderline: Boolean = false,
+        val runs: List<DocTextRun> = emptyList(),
+        val alignment: DocTextAlign = DocTextAlign.START
     ) : DocBlock
 
     data class BulletItem(
         override val id: String = UUID.randomUUID().toString(),
         val text: String = "",
-        val isBold: Boolean = false
+        val isBold: Boolean = false,
+        val runs: List<DocTextRun> = emptyList(),
+        val indentLevel: Int = 0,
+        val listMarker: String = "•"
     ) : DocBlock
 
     data class TableBlock(
         override val id: String = UUID.randomUUID().toString(),
-        val rows: List<List<String>> = listOf(listOf("Column A", "Column B"), listOf("", ""))
+        val rows: List<List<String>> = listOf(listOf("Column A", "Column B"), listOf("", "")),
+        val hasHeaderRow: Boolean = true
     ) : DocBlock
 }
 
@@ -285,13 +302,19 @@ data class PptxDocModel(
 
 // --- XLSX & CSV ---
 
+enum class CellTextAlign { AUTO, START, CENTER, END }
+
 data class SheetData(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "Sheet1",
     val rows: List<List<String>> = emptyList(),
     val sortColumn: Int? = null,
     val sortDirection: SortDirection = SortDirection.NONE,
-    val treatFirstRowAsHeader: Boolean = true
+    val treatFirstRowAsHeader: Boolean = true,
+    val cachedFormulaValues: Map<Pair<Int, Int>, String> = emptyMap(),
+    val cellAlignments: Map<Pair<Int, Int>, CellTextAlign> = emptyMap(),
+    val boldCells: Set<Pair<Int, Int>> = emptySet(),
+    val columnWidthHints: Map<Int, Float> = emptyMap()
 ) {
     val columnCount: Int
         get() = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1

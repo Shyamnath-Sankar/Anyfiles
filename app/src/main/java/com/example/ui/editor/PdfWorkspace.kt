@@ -43,10 +43,13 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.StickyNote2
+import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.TextIncrease
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,6 +70,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -79,6 +83,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -89,6 +94,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -117,6 +123,8 @@ import com.example.viewmodel.DocumentEditorUiState
 import com.example.viewmodel.DocumentEditorViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private enum class PdfTool { EDIT_TEXT, PAN, PEN, HIGHLIGHTER, NOTE }
@@ -199,7 +207,6 @@ fun PdfWorkspace(
         }
     }
 
-    // Matching background/ink colors so inline PDF text edits blend invisibly into Paper, Sepia, and Night modes
     val pagePatchBg = when (state.paperMode) {
         ReaderPaperMode.PAPER -> Color.White
         ReaderPaperMode.SEPIA -> Color(0xFFF9E8CC)
@@ -259,7 +266,10 @@ fun PdfWorkspace(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            val baseWidth = (maxWidth - 28.dp).coerceAtLeast(240.dp).coerceAtMost(760.dp)
+            val isLandscape = maxWidth > maxHeight
+            val pad = if (isLandscape) 8.dp else 14.dp
+            val maxPageWidth = if (isLandscape) 920.dp else 760.dp
+            val baseWidth = (maxWidth - pad * 2).coerceAtLeast(240.dp).coerceAtMost(maxPageWidth)
             val zoomedWidth = baseWidth * state.zoomScale
 
             HorizontalPager(
@@ -301,7 +311,7 @@ fun PdfWorkspace(
                         .fillMaxSize()
                         .verticalScroll(vScroll, enabled = allowPanScroll)
                         .horizontalScroll(hScroll, enabled = state.zoomScale > 1.02f && allowPanScroll)
-                        .padding(14.dp),
+                        .padding(pad),
                     contentAlignment = Alignment.TopCenter
                 ) {
                     val bmp = renderedBitmap
@@ -338,18 +348,25 @@ fun PdfWorkspace(
                             onCommitTextBlock = { blockId, updated ->
                                 viewModel.updatePdfTextBlock(idx, blockId, updated)
                             },
+                            onAdjustTextBlockStyle = { blockId, fontDelta, toggleBold ->
+                                viewModel.updatePdfTextBlockStyle(idx, blockId, fontDelta, toggleBold)
+                            },
                             onDeleteTextBlock = { blockId ->
                                 activeTextBlockId = null
                                 viewModel.deletePdfTextBlock(idx, blockId)
                             },
-                            onTapEmptyPageInTextMode = { pt ->
+                            onTapPageInTextMode = { pt ->
                                 if (activeTextBlockId != null) {
-                                    // Tap outside active inline text field finishes editing it
+                                    // Tap outside active inline editor commits & closes it
                                     activeTextBlockId = null
-                                } else if (pageSpec.isEditableTextPage) {
-                                    // Drop cursor directly on the page to type new inline text
-                                    val newId = viewModel.addPdfInlineTextBlock(idx, pt.x, pt.y)
-                                    activeTextBlockId = newId
+                                } else {
+                                    val hit = hitTestTextBlock(pageSpec.textBlocks, pt)
+                                    if (hit != null) {
+                                        activeTextBlockId = hit.id
+                                    } else if (pageSpec.isEditableTextPage) {
+                                        val newId = viewModel.addPdfInlineTextBlock(idx, pt.x, pt.y)
+                                        activeTextBlockId = newId
+                                    }
                                 }
                             },
                             onCommitStroke = { stroke -> viewModel.addPdfStroke(idx, stroke) },
@@ -434,6 +451,28 @@ fun PdfWorkspace(
     }
 }
 
+/**
+ * Finds the closest PDF text line/span under a tap point with generous vertical touch slop
+ * so small body text on dense PDF pages is effortless to tap and edit directly in place.
+ */
+private fun hitTestTextBlock(blocks: List<PdfTextBlock>, tap: NormalizedPoint): PdfTextBlock? {
+    val padX = 0.014f
+    val padY = 0.012f
+    val candidates = blocks.filter { b ->
+        tap.x >= (b.xRatio - padX) &&
+            tap.x <= (b.xRatio + b.widthRatio + padX) &&
+            tap.y >= (b.yRatio - padY) &&
+            tap.y <= (b.yRatio + b.heightRatio + padY)
+    }
+    if (candidates.isEmpty()) return null
+    return candidates.minByOrNull { b ->
+        val cx = b.xRatio + b.widthRatio * 0.5f
+        val cy = b.yRatio + b.heightRatio * 0.5f
+        // Prioritize exact vertical match over horizontal distance
+        hypot((tap.x - cx) * 0.35f, abs(tap.y - cy) * 2.2f)
+    }
+}
+
 @Composable
 private fun PdfInteractivePageSurface(
     bitmap: Bitmap,
@@ -451,8 +490,9 @@ private fun PdfInteractivePageSurface(
     hasSearchMatch: Boolean,
     onSelectTextBlock: (String?) -> Unit,
     onCommitTextBlock: (String, String) -> Unit,
+    onAdjustTextBlockStyle: (String, Float, Boolean) -> Unit,
     onDeleteTextBlock: (String) -> Unit,
-    onTapEmptyPageInTextMode: (NormalizedPoint) -> Unit,
+    onTapPageInTextMode: (NormalizedPoint) -> Unit,
     onCommitStroke: (InkStroke) -> Unit,
     onTapAddNote: (NormalizedPoint) -> Unit,
     onRemoveNote: (String) -> Unit,
@@ -466,6 +506,8 @@ private fun PdfInteractivePageSurface(
     }
 
     val isInlineTextMode = isEditMode && activeTool == PdfTool.EDIT_TEXT
+    val latestOnTapTextMode by rememberUpdatedState(onTapPageInTextMode)
+    val primaryColor = MaterialTheme.colorScheme.primary
 
     Surface(
         modifier = modifier.aspectRatio(aspectRatio),
@@ -481,14 +523,14 @@ private fun PdfInteractivePageSurface(
             val widthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
             val heightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
 
-            // 1. Base PDF Page Bitmap
-            val emptyTapModifier = if (isInlineTextMode) {
-                Modifier.pointerInput(pageSpec.id, activeTextBlockId, pageSpec.isEditableTextPage) {
+            // 1. Base PDF Page Bitmap + Direct Tap Hit-Tester in Edit Text Mode
+            val tapModifier = if (isInlineTextMode) {
+                Modifier.pointerInput(pageSpec.id, pageSpec.textBlocks, activeTextBlockId) {
                     detectTapGestures { offset ->
-                        onTapEmptyPageInTextMode(
+                        latestOnTapTextMode(
                             NormalizedPoint(
-                                (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.03f, 0.85f),
-                                (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.03f, 0.90f)
+                                (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.01f, 0.98f),
+                                (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.01f, 0.98f)
                             )
                         )
                     }
@@ -504,14 +546,34 @@ private fun PdfInteractivePageSurface(
                 colorFilter = colorFilter,
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(emptyTapModifier)
+                    .then(tapModifier)
             )
 
-            // 2. Direct In-Page Editable Text Layer (edits happen right ON the PDF page, zero popup dialog!)
+            // 2. Subtle single-Canvas underline guide in Edit Text mode (zero cluttered blue boxes!)
+            if (isInlineTextMode && pageSpec.textBlocks.isNotEmpty()) {
+                val guideDash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f) }
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val guideColor = primaryColor.copy(alpha = 0.28f)
+                    for (block in pageSpec.textBlocks) {
+                        if (block.id == activeTextBlockId || block.isModified || block.isNewBlock) continue
+                        val startX = block.xRatio * size.width
+                        val endX = (block.xRatio + block.widthRatio) * size.width
+                        val lineY = (block.yRatio + block.heightRatio) * size.height
+                        drawLine(
+                            color = guideColor,
+                            start = Offset(startX, lineY),
+                            end = Offset(endX, lineY),
+                            strokeWidth = 1.4f,
+                            pathEffect = guideDash
+                        )
+                    }
+                }
+            }
+
+            // 3. Direct In-Page Editable & Modified Text Overlays (only composed for focused/edited blocks!)
             pageSpec.textBlocks.forEach { block ->
                 val isFocused = isInlineTextMode && activeTextBlockId == block.id
-                val shouldRenderOverlay = isFocused || block.isModified || block.isNewBlock || isInlineTextMode
-                if (shouldRenderOverlay) {
+                if (isFocused || block.isModified || block.isNewBlock) {
                     InlinePdfTextBlockOverlay(
                         block = block,
                         widthPx = widthPx,
@@ -522,13 +584,16 @@ private fun PdfInteractivePageSurface(
                         isFocused = isFocused,
                         onTapBlock = { onSelectTextBlock(block.id) },
                         onCommit = { updated -> onCommitTextBlock(block.id, updated) },
+                        onAdjustStyle = { fontDelta, toggleBold ->
+                            onAdjustTextBlockStyle(block.id, fontDelta, toggleBold)
+                        },
                         onDone = { onSelectTextBlock(null) },
                         onDelete = { onDeleteTextBlock(block.id) }
                     )
                 }
             }
 
-            // 3. Vector Ink & Highlighter Overlay (on top of text layer so highlights mark edited text cleanly)
+            // 4. Vector Ink & Highlighter Overlay
             val gestureModifier = when {
                 isEditMode && (activeTool == PdfTool.PEN || activeTool == PdfTool.HIGHLIGHTER) -> {
                     Modifier.pointerInput(pageSpec.id, activeTool, activeColor, widthRatio) {
@@ -608,7 +673,7 @@ private fun PdfInteractivePageSurface(
                 }
             }
 
-            // 4. Text Notes Overlay
+            // 5. Text Notes Overlay
             pageSpec.notes.forEach { note ->
                 val offsetX = (note.xRatio * widthPx).roundToInt()
                 val offsetY = (note.yRatio * heightPx).roundToInt()
@@ -661,66 +726,98 @@ private fun InlinePdfTextBlockOverlay(
     isFocused: Boolean,
     onTapBlock: () -> Unit,
     onCommit: (String) -> Unit,
+    onAdjustStyle: (Float, Boolean) -> Unit,
     onDone: () -> Unit,
     onDelete: () -> Unit
 ) {
     val density = LocalDensity.current
     val leftPx = (block.xRatio * widthPx).roundToInt().coerceAtLeast(0)
     val topPx = (block.yRatio * heightPx).roundToInt().coerceAtLeast(0)
-    val origWidthDp = with(density) { (block.widthRatio * widthPx).toDp() }.coerceAtLeast(28.dp)
-    val origHeightDp = with(density) { (block.heightRatio * heightPx).toDp() }.coerceAtLeast(14.dp)
-    val maxWidthDp = with(density) { ((1f - block.xRatio - 0.02f).coerceAtLeast(0.18f) * widthPx).toDp() }
-    val fontSizeSp = with(density) { (block.fontSizeRatio * widthPx).coerceIn(9f, 72f).toSp() }
+    val origWidthDp = with(density) { (block.widthRatio * widthPx).toDp() }.coerceAtLeast(24.dp)
+    val origHeightDp = with(density) { (block.heightRatio * heightPx).toDp() }.coerceAtLeast(13.dp)
+    val maxWidthDp = with(density) { ((1f - block.xRatio - 0.015f).coerceAtLeast(0.20f) * widthPx).toDp() }
+    val fontSizeSp = with(density) { (block.fontSizeRatio * widthPx).coerceIn(8f, 68f).toSp() }
     val primaryColor = MaterialTheme.colorScheme.primary
 
+    @Suppress("DEPRECATION")
+    val tightTextStyle = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontSize = fontSizeSp,
+        fontWeight = if (block.isBold) FontWeight.Bold else FontWeight.Normal,
+        color = pagePatchInk,
+        platformStyle = PlatformTextStyle(includeFontPadding = false)
+    )
+
     if (isFocused) {
-        var fieldValue by remember(block.id, block.text) {
+        // Key ONLY on block.id so debounced commits NEVER reset selection or jump the cursor while typing!
+        var fieldValue by remember(block.id) {
             mutableStateOf(TextFieldValue(block.text, TextRange(block.text.length)))
         }
+        val latestOnCommit by rememberUpdatedState(onCommit)
+        val latestBlockText by rememberUpdatedState(block.text)
         val focusRequester = remember { FocusRequester() }
 
         LaunchedEffect(block.id) {
             runCatching { focusRequester.requestFocus() }
         }
 
-        // Smooth debounced commit so Undo/Redo/Save capture edits without cursor lag
+        // Smooth debounced commit for Undo/Redo/Save without resetting cursor position
         LaunchedEffect(fieldValue.text) {
-            if (fieldValue.text != block.text) {
-                delay(420)
-                onCommit(fieldValue.text)
+            if (fieldValue.text != latestBlockText) {
+                delay(480)
+                latestOnCommit(fieldValue.text)
             }
         }
 
         DisposableEffect(block.id) {
             onDispose {
-                if (fieldValue.text != block.text) {
-                    onCommit(fieldValue.text)
+                if (fieldValue.text != latestBlockText) {
+                    latestOnCommit(fieldValue.text)
                 }
             }
+        }
+
+        val showToolbarAbove = block.yRatio > 0.80f
+        val toolbarHeightPx = with(density) { 40.dp.roundToPx() }
+        val offsetY = if (showToolbarAbove) {
+            (topPx - toolbarHeightPx - 4).coerceAtLeast(2)
+        } else {
+            (topPx - 2).coerceAtLeast(0)
         }
 
         Column(
             modifier = Modifier
                 .zIndex(10f)
-                .offset { IntOffset((leftPx - 3).coerceAtLeast(0), (topPx - 3).coerceAtLeast(0)) }
+                .offset { IntOffset((leftPx - 3).coerceAtLeast(0), offsetY) }
         ) {
+            if (showToolbarAbove) {
+                InlinePdfMicroToolbar(
+                    isBold = block.isBold,
+                    primaryColor = primaryColor,
+                    onSmallerFont = { onAdjustStyle(-0.0025f, false) },
+                    onLargerFont = { onAdjustStyle(+0.0025f, false) },
+                    onToggleBold = { onAdjustStyle(0f, true) },
+                    onDelete = onDelete,
+                    onDone = {
+                        if (fieldValue.text != latestBlockText) latestOnCommit(fieldValue.text)
+                        onDone()
+                    },
+                    modifier = Modifier.padding(bottom = 4.dp)
+                )
+            }
+
             Box(
                 modifier = Modifier
-                    .widthIn(min = origWidthDp.coerceAtLeast(72.dp), max = maxWidthDp)
+                    .widthIn(min = origWidthDp.coerceAtLeast(56.dp), max = maxWidthDp)
                     .defaultMinSize(minHeight = origHeightDp)
-                    .background(pagePatchBg, RoundedCornerShape(4.dp))
-                    .border(1.5.dp, primaryColor, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                    .background(pagePatchBg, RoundedCornerShape(3.dp))
+                    .border(1.5.dp, primaryColor, RoundedCornerShape(3.dp))
+                    .padding(horizontal = 2.dp, vertical = 1.dp)
             ) {
                 BasicTextField(
                     value = fieldValue,
                     onValueChange = { fieldValue = it },
-                    textStyle = TextStyle(
-                        fontFamily = FontFamily.SansSerif,
-                        fontSize = fontSizeSp,
-                        fontWeight = if (block.isBold) FontWeight.Bold else FontWeight.Normal,
-                        color = pagePatchInk
-                    ),
+                    textStyle = tightTextStyle,
                     cursorBrush = SolidColor(primaryColor),
                     modifier = Modifier
                         .focusRequester(focusRequester)
@@ -729,11 +826,7 @@ private fun InlinePdfTextBlockOverlay(
                         if (fieldValue.text.isEmpty()) {
                             Text(
                                 text = "Type text…",
-                                style = TextStyle(
-                                    fontFamily = FontFamily.SansSerif,
-                                    fontSize = fontSizeSp,
-                                    color = pagePatchInk.copy(alpha = 0.4f)
-                                )
+                                style = tightTextStyle.copy(color = pagePatchInk.copy(alpha = 0.38f))
                             )
                         }
                         inner()
@@ -741,53 +834,24 @@ private fun InlinePdfTextBlockOverlay(
                 )
             }
 
-            // Compact inline micro-pill directly under the active text field (no modal dialog!)
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shadowElevation = 3.dp,
-                modifier = Modifier.padding(top = 4.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                ) {
-                    IconButton(
-                        onClick = {
-                            if (fieldValue.text != block.text) onCommit(fieldValue.text)
-                            onDone()
-                        },
-                        modifier = Modifier
-                            .size(28.dp)
-                            .testTag("pdf_inline_done_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Check,
-                            contentDescription = "Finish editing text",
-                            tint = primaryColor,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .testTag("pdf_inline_delete_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.DeleteOutline,
-                            contentDescription = "Erase text",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
+            if (!showToolbarAbove) {
+                InlinePdfMicroToolbar(
+                    isBold = block.isBold,
+                    primaryColor = primaryColor,
+                    onSmallerFont = { onAdjustStyle(-0.0025f, false) },
+                    onLargerFont = { onAdjustStyle(+0.0025f, false) },
+                    onToggleBold = { onAdjustStyle(0f, true) },
+                    onDelete = onDelete,
+                    onDone = {
+                        if (fieldValue.text != latestBlockText) latestOnCommit(fieldValue.text)
+                        onDone()
+                    },
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
         }
     } else if (block.isModified || block.isNewBlock) {
-        // Modified or added text rendered seamlessly right ON the PDF page
+        // Modified or newly typed text blended seamlessly directly onto the PDF page
         Box(
             modifier = Modifier
                 .zIndex(2f)
@@ -798,40 +862,88 @@ private fun InlinePdfTextBlockOverlay(
                 .then(
                     if (isInlineTextMode) {
                         Modifier
-                            .border(0.8.dp, primaryColor.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
+                            .border(0.75.dp, primaryColor.copy(alpha = 0.45f), RoundedCornerShape(2.dp))
                             .clickable(onClick = onTapBlock)
                     } else {
                         Modifier
                     }
                 )
-                .padding(horizontal = 2.dp)
+                .padding(horizontal = 2.dp, vertical = 1.dp)
         ) {
             if (block.text.isNotEmpty()) {
                 Text(
                     text = block.text,
-                    style = TextStyle(
-                        fontFamily = FontFamily.SansSerif,
-                        fontSize = fontSizeSp,
-                        fontWeight = if (block.isBold) FontWeight.Bold else FontWeight.Normal,
-                        color = pagePatchInk
-                    )
+                    style = tightTextStyle
                 )
             }
         }
-    } else if (isInlineTextMode) {
-        // Unmodified original PDF text: subtle translucent tap target right over the native PDF text
-        Box(
-            modifier = Modifier
-                .zIndex(1f)
-                .offset { IntOffset((leftPx - 2).coerceAtLeast(0), (topPx - 1).coerceAtLeast(0)) }
-                .width(origWidthDp + 4.dp)
-                .defaultMinSize(minHeight = origHeightDp + 2.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(primaryColor.copy(alpha = 0.08f))
-                .border(0.75.dp, primaryColor.copy(alpha = 0.35f), RoundedCornerShape(3.dp))
-                .clickable(onClick = onTapBlock)
-                .testTag("pdf_text_block_${block.id}")
-        )
+    }
+}
+
+@Composable
+private fun InlinePdfMicroToolbar(
+    isBold: Boolean,
+    primaryColor: Color,
+    onSmallerFont: () -> Unit,
+    onLargerFont: () -> Unit,
+    onToggleBold: () -> Unit,
+    onDelete: () -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 4.dp,
+        modifier = modifier
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+        ) {
+            IconButton(onClick = onSmallerFont, modifier = Modifier.size(30.dp)) {
+                Icon(Icons.Filled.TextDecrease, contentDescription = "Smaller text", modifier = Modifier.size(16.dp))
+            }
+            IconButton(onClick = onLargerFont, modifier = Modifier.size(30.dp)) {
+                Icon(Icons.Filled.TextIncrease, contentDescription = "Larger text", modifier = Modifier.size(16.dp))
+            }
+            IconButton(onClick = onToggleBold, modifier = Modifier.size(30.dp)) {
+                Icon(
+                    Icons.Filled.FormatBold,
+                    contentDescription = "Toggle bold",
+                    tint = if (isBold) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier
+                    .size(30.dp)
+                    .testTag("pdf_inline_delete_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.DeleteOutline,
+                    contentDescription = "Erase text",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            IconButton(
+                onClick = onDone,
+                modifier = Modifier
+                    .size(30.dp)
+                    .testTag("pdf_inline_done_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "Finish editing text",
+                    tint = primaryColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
     }
 }
 
@@ -982,7 +1094,7 @@ private fun PdfAnnotationToolbar(
                     Text(
                         text = when {
                             !isEditableTextPage -> "Scanned / image-only page — use Pen, Highlight, or Note"
-                            hasDetectedBlocks -> "Tap highlighted text directly on the PDF to edit in place"
+                            hasDetectedBlocks -> "Tap any underlined line directly on the PDF to edit in place"
                             else -> "Tap anywhere on the page to type text directly"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -1035,7 +1147,7 @@ private fun AddPdfNoteDialog(
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
-                placeholder = { Text("Type annotation note…") },
+                label = { Text("Note text") },
                 minLines = 2,
                 maxLines = 4,
                 modifier = Modifier.fillMaxWidth()
@@ -1047,6 +1159,8 @@ private fun AddPdfNoteDialog(
                 enabled = text.isNotBlank()
             ) { Text("Place Note") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
     )
 }

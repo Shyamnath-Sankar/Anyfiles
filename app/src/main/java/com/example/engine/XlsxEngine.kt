@@ -1,6 +1,7 @@
 package com.example.engine
 
 import android.util.Xml
+import com.example.data.model.CellTextAlign
 import com.example.data.model.SheetData
 import com.example.data.model.SpreadsheetDocModel
 import org.xmlpull.v1.XmlPullParser
@@ -13,18 +14,58 @@ import java.util.zip.ZipOutputStream
 
 object XlsxEngine {
 
+    private data class CellXfStyle(
+        val numFmtId: Int = 0,
+        val fontId: Int = 0,
+        val horizontalAlign: CellTextAlign = CellTextAlign.AUTO
+    )
+
+    private data class StylesWorkbookInfo(
+        val customFormats: Map<Int, String> = emptyMap(),
+        val boldFontIds: Set<Int> = emptySet(),
+        val cellXfs: List<CellXfStyle> = emptyList()
+    )
+
+    private data class WorkbookMeta(
+        val sheets: List<Pair<String, String>>,
+        val use1904DateSystem: Boolean
+    )
+
+    private data class ParsedWorksheet(
+        val rows: List<List<String>>,
+        val cachedFormulaValues: Map<Pair<Int, Int>, String>,
+        val cellAlignments: Map<Pair<Int, Int>, CellTextAlign>,
+        val boldCells: Set<Pair<Int, Int>>,
+        val columnWidthHints: Map<Int, Float>
+    )
+
     fun parse(inputStream: InputStream): SpreadsheetDocModel {
         val entries = readZipEntries(inputStream)
         val sharedStrings = entries["xl/sharedStrings.xml"]?.let { parseSharedStrings(it) } ?: emptyList()
+        val stylesInfo = entries["xl/styles.xml"]?.let { parseStyles(it) } ?: StylesWorkbookInfo()
         val relMap = entries["xl/_rels/workbook.xml.rels"]?.let { parseRelationships(it) } ?: emptyMap()
-        val sheetDefs = entries["xl/workbook.xml"]?.let { parseWorkbookSheets(it, relMap) } ?: emptyList()
+        val workbookMeta = entries["xl/workbook.xml"]?.let { parseWorkbookMeta(it, relMap) }
+            ?: WorkbookMeta(emptyList(), false)
 
-        val sheets = if (sheetDefs.isNotEmpty()) {
-            sheetDefs.mapIndexed { idx, (name, targetPath) ->
+        val sheets = if (workbookMeta.sheets.isNotEmpty()) {
+            workbookMeta.sheets.mapIndexed { idx, (name, targetPath) ->
                 val xmlBytes = entries[targetPath]
                     ?: entries["xl/worksheets/sheet${idx + 1}.xml"]
-                val rows = xmlBytes?.let { parseWorksheet(it, sharedStrings) } ?: listOf(listOf("", "", ""))
-                SheetData(name = name, rows = padRows(rows))
+                val parsed = xmlBytes?.let {
+                    parseWorksheet(it, sharedStrings, stylesInfo, workbookMeta.use1904DateSystem)
+                }
+                if (parsed != null) {
+                    SheetData(
+                        name = name,
+                        rows = padRows(parsed.rows),
+                        cachedFormulaValues = parsed.cachedFormulaValues,
+                        cellAlignments = parsed.cellAlignments,
+                        boldCells = parsed.boldCells,
+                        columnWidthHints = parsed.columnWidthHints
+                    )
+                } else {
+                    SheetData(name = name, rows = listOf(listOf("", "", "")))
+                }
             }
         } else {
             val fallbackSheets = entries.keys
@@ -34,8 +75,20 @@ object XlsxEngine {
                 listOf(SheetData(name = "Sheet1", rows = listOf(listOf("Column A", "Column B"), listOf("", ""))))
             } else {
                 fallbackSheets.mapIndexed { idx, path ->
-                    val rows = parseWorksheet(entries.getValue(path), sharedStrings)
-                    SheetData(name = "Sheet${idx + 1}", rows = padRows(rows))
+                    val parsed = parseWorksheet(
+                        entries.getValue(path),
+                        sharedStrings,
+                        stylesInfo,
+                        workbookMeta.use1904DateSystem
+                    )
+                    SheetData(
+                        name = "Sheet${idx + 1}",
+                        rows = padRows(parsed.rows),
+                        cachedFormulaValues = parsed.cachedFormulaValues,
+                        cellAlignments = parsed.cellAlignments,
+                        boldCells = parsed.boldCells,
+                        columnWidthHints = parsed.columnWidthHints
+                    )
                 }
             }
         }
@@ -79,10 +132,101 @@ object XlsxEngine {
 
     private fun padRows(rows: List<List<String>>): List<List<String>> {
         if (rows.isEmpty()) return listOf(listOf("", "", ""), listOf("", "", ""))
-        val maxCols = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
-        return rows.map { row ->
+        // Trim trailing completely blank rows (keep at least 1 row)
+        var lastNonEmpty = rows.lastIndex
+        while (lastNonEmpty > 0 && rows[lastNonEmpty].all { it.isBlank() }) {
+            lastNonEmpty--
+        }
+        val trimmed = rows.subList(0, lastNonEmpty + 1)
+        val maxCols = trimmed.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+        return trimmed.map { row ->
             if (row.size < maxCols) row + List(maxCols - row.size) { "" } else row
         }
+    }
+
+    private fun parseStyles(bytes: ByteArray): StylesWorkbookInfo {
+        val customFormats = mutableMapOf<Int, String>()
+        val boldFonts = mutableSetOf<Int>()
+        val cellXfs = mutableListOf<CellXfStyle>()
+
+        val parser = Xml.newPullParser().apply {
+            setInput(ByteArrayInputStream(bytes), "UTF-8")
+        }
+
+        var inFonts = false
+        var currentFontIdx = -1
+        var inFont = false
+        var inCellXfs = false
+        var currentXfNumFmtId = 0
+        var currentXfFontId = 0
+        var currentXfAlign = CellTextAlign.AUTO
+        var insideXf = false
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "numFmt" -> {
+                        val id = parser.getAttributeValue(null, "numFmtId")?.toIntOrNull()
+                        val code = parser.getAttributeValue(null, "formatCode")
+                        if (id != null && !code.isNullOrBlank()) {
+                            customFormats[id] = code
+                        }
+                    }
+                    "fonts" -> {
+                        inFonts = true
+                        currentFontIdx = -1
+                    }
+                    "font" -> if (inFonts) {
+                        inFont = true
+                        currentFontIdx++
+                    }
+                    "b" -> if (inFont) {
+                        val v = parser.getAttributeValue(null, "val")
+                        if (v == null || (v != "0" && !v.equals("false", ignoreCase = true))) {
+                            boldFonts.add(currentFontIdx)
+                        }
+                    }
+                    "cellXfs" -> inCellXfs = true
+                    "xf" -> if (inCellXfs) {
+                        insideXf = true
+                        currentXfNumFmtId = parser.getAttributeValue(null, "numFmtId")?.toIntOrNull() ?: 0
+                        currentXfFontId = parser.getAttributeValue(null, "fontId")?.toIntOrNull() ?: 0
+                        currentXfAlign = CellTextAlign.AUTO
+                    }
+                    "alignment" -> if (inCellXfs && insideXf) {
+                        val horiz = parser.getAttributeValue(null, "horizontal")?.lowercase()
+                        currentXfAlign = when (horiz) {
+                            "left" -> CellTextAlign.START
+                            "center", "centercontinuous", "distributed" -> CellTextAlign.CENTER
+                            "right" -> CellTextAlign.END
+                            else -> CellTextAlign.AUTO
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "fonts" -> inFonts = false
+                    "font" -> inFont = false
+                    "xf" -> if (inCellXfs && insideXf) {
+                        cellXfs.add(
+                            CellXfStyle(
+                                numFmtId = currentXfNumFmtId,
+                                fontId = currentXfFontId,
+                                horizontalAlign = currentXfAlign
+                            )
+                        )
+                        insideXf = false
+                    }
+                    "cellXfs" -> inCellXfs = false
+                }
+            }
+            event = parser.next()
+        }
+        return StylesWorkbookInfo(
+            customFormats = customFormats,
+            boldFontIds = boldFonts,
+            cellXfs = cellXfs
+        )
     }
 
     private fun parseSharedStrings(bytes: ByteArray): List<String> {
@@ -92,6 +236,7 @@ object XlsxEngine {
         }
         var inSi = false
         var inT = false
+        var inPhonetic = false
         val current = StringBuilder()
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -101,11 +246,13 @@ object XlsxEngine {
                         inSi = true
                         current.setLength(0)
                     }
-                    "t" -> if (inSi) inT = true
+                    "rPh" -> if (inSi) inPhonetic = true
+                    "t" -> if (inSi && !inPhonetic) inT = true
                 }
-                XmlPullParser.TEXT -> if (inSi && inT) current.append(parser.text.orEmpty())
+                XmlPullParser.TEXT -> if (inSi && inT && !inPhonetic) current.append(parser.text.orEmpty())
                 XmlPullParser.END_TAG -> when (parser.name) {
                     "t" -> inT = false
+                    "rPh" -> inPhonetic = false
                     "si" -> {
                         inSi = false
                         list.add(current.toString())
@@ -128,7 +275,7 @@ object XlsxEngine {
                 val id = parser.getAttributeValue(null, "Id")
                 val target = parser.getAttributeValue(null, "Target")
                 if (!id.isNullOrBlank() && !target.isNullOrBlank()) {
-                    val normalized = target.removePrefix("/")
+                    val normalized = target.removePrefix("/").removePrefix("../")
                     map[id] = if (normalized.startsWith("xl/")) normalized else "xl/$normalized"
                 }
             }
@@ -137,37 +284,57 @@ object XlsxEngine {
         return map
     }
 
-    private fun parseWorkbookSheets(bytes: ByteArray, rels: Map<String, String>): List<Pair<String, String>> {
+    private fun parseWorkbookMeta(bytes: ByteArray, rels: Map<String, String>): WorkbookMeta {
         val list = mutableListOf<Pair<String, String>>()
+        var use1904 = false
         val parser = Xml.newPullParser().apply {
             setInput(ByteArrayInputStream(bytes), "UTF-8")
         }
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
-            if (event == XmlPullParser.START_TAG && parser.name == "sheet") {
-                val name = parser.getAttributeValue(null, "name") ?: "Sheet${list.size + 1}"
-                var relId: String? = null
-                for (i in 0 until parser.attributeCount) {
-                    if (parser.getAttributeName(i).endsWith("id")) {
-                        relId = parser.getAttributeValue(i)
-                        break
+            if (event == XmlPullParser.START_TAG) {
+                when (parser.name) {
+                    "workbookPr" -> {
+                        val d1904 = parser.getAttributeValue(null, "date1904")
+                        use1904 = d1904 == "1" || d1904.equals("true", ignoreCase = true)
+                    }
+                    "sheet" -> {
+                        val name = parser.getAttributeValue(null, "name") ?: "Sheet${list.size + 1}"
+                        var relId: String? = null
+                        for (i in 0 until parser.attributeCount) {
+                            if (parser.getAttributeName(i).endsWith("id")) {
+                                relId = parser.getAttributeValue(i)
+                                break
+                            }
+                        }
+                        val target = relId?.let { rels[it] } ?: "xl/worksheets/sheet${list.size + 1}.xml"
+                        list.add(name to target)
                     }
                 }
-                val target = relId?.let { rels[it] } ?: "xl/worksheets/sheet${list.size + 1}.xml"
-                list.add(name to target)
             }
             event = parser.next()
         }
-        return list
+        return WorkbookMeta(sheets = list, use1904DateSystem = use1904)
     }
 
-    private fun parseWorksheet(bytes: ByteArray, sharedStrings: List<String>): List<List<String>> {
+    private fun parseWorksheet(
+        bytes: ByteArray,
+        sharedStrings: List<String>,
+        styles: StylesWorkbookInfo,
+        use1904: Boolean
+    ): ParsedWorksheet {
         val grid = mutableMapOf<Int, MutableMap<Int, String>>()
+        val cachedFormulaValues = mutableMapOf<Pair<Int, Int>, String>()
+        val cellAlignments = mutableMapOf<Pair<Int, Int>, CellTextAlign>()
+        val boldCells = mutableSetOf<Pair<Int, Int>>()
+        val colWidthHints = mutableMapOf<Int, Float>()
+
         var maxRow = -1
         var maxCol = -1
         var currentRowIdx = 0
         var currentColIdx = 0
         var cellType: String? = null
+        var cellStyleIdx: Int? = null
         var inV = false
         var inF = false
         var inT = false
@@ -182,6 +349,17 @@ object XlsxEngine {
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
                 XmlPullParser.START_TAG -> when (parser.name) {
+                    "col" -> {
+                        val minC = parser.getAttributeValue(null, "min")?.toIntOrNull()
+                        val maxC = parser.getAttributeValue(null, "max")?.toIntOrNull()
+                        val w = parser.getAttributeValue(null, "width")?.toFloatOrNull()
+                        if (minC != null && maxC != null && w != null && w > 0f) {
+                            val clampedMax = maxC.coerceAtMost(minC + 64)
+                            for (c in minC..clampedMax) {
+                                colWidthHints[c - 1] = w
+                            }
+                        }
+                    }
                     "row" -> {
                         val rAttr = parser.getAttributeValue(null, "r")?.toIntOrNull()
                         currentRowIdx = if (rAttr != null) rAttr - 1 else currentRowIdx
@@ -195,6 +373,7 @@ object XlsxEngine {
                             currentColIdx = parsed.second
                         }
                         cellType = parser.getAttributeValue(null, "t")
+                        cellStyleIdx = parser.getAttributeValue(null, "s")?.toIntOrNull()
                         valueBuf.setLength(0)
                         formulaBuf.setLength(0)
                         inlineBuf.setLength(0)
@@ -214,19 +393,50 @@ object XlsxEngine {
                     "f" -> inF = false
                     "t" -> inT = false
                     "c" -> {
-                        val finalText = when {
-                            formulaBuf.isNotEmpty() -> {
-                                val f = formulaBuf.toString().trim()
-                                if (f.startsWith("=")) f else "=$f"
+                        val xf = cellStyleIdx?.let { styles.cellXfs.getOrNull(it) }
+                        val numFmtId = xf?.numFmtId ?: 0
+                        val rawV = valueBuf.toString()
+
+                        fun formatCachedValue(): String {
+                            return when (cellType) {
+                                "s" -> {
+                                    val idx = rawV.trim().toIntOrNull()
+                                    if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else ""
+                                }
+                                "inlineStr" -> inlineBuf.toString()
+                                "str", "e" -> rawV
+                                "b" -> if (rawV.trim() == "1") "TRUE" else "FALSE"
+                                "d" -> ExcelNumberFormatter.formatIsoDateCell(rawV, numFmtId, styles.customFormats)
+                                else -> ExcelNumberFormatter.formatNumericCell(
+                                    rawValue = rawV,
+                                    numFmtId = numFmtId,
+                                    customFormats = styles.customFormats,
+                                    use1904 = use1904
+                                )
                             }
-                            cellType == "s" -> {
-                                val idx = valueBuf.toString().trim().toIntOrNull()
-                                if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else ""
-                            }
-                            cellType == "inlineStr" -> inlineBuf.toString()
-                            cellType == "b" -> if (valueBuf.toString().trim() == "1") "TRUE" else "FALSE"
-                            else -> valueBuf.toString()
                         }
+
+                        val hasFormula = formulaBuf.isNotEmpty()
+                        val finalText = if (hasFormula) {
+                            val f = formulaBuf.toString().trim()
+                            val cached = formatCachedValue()
+                            if (cached.isNotEmpty()) {
+                                cachedFormulaValues[currentRowIdx to currentColIdx] = cached
+                            }
+                            if (f.startsWith("=")) f else "=$f"
+                        } else {
+                            formatCachedValue()
+                        }
+
+                        if (xf != null) {
+                            if (xf.horizontalAlign != CellTextAlign.AUTO) {
+                                cellAlignments[currentRowIdx to currentColIdx] = xf.horizontalAlign
+                            }
+                            if (xf.fontId in styles.boldFontIds) {
+                                boldCells.add(currentRowIdx to currentColIdx)
+                            }
+                        }
+
                         if (finalText.isNotEmpty()) {
                             grid.getOrPut(currentRowIdx) { mutableMapOf() }[currentColIdx] = finalText
                             if (currentRowIdx > maxRow) maxRow = currentRowIdx
@@ -240,11 +450,14 @@ object XlsxEngine {
             event = parser.next()
         }
 
-        if (maxRow < 0 || maxCol < 0) return emptyList()
-        return List(maxRow + 1) { r ->
+        if (maxRow < 0 || maxCol < 0) {
+            return ParsedWorksheet(emptyList(), cachedFormulaValues, cellAlignments, boldCells, colWidthHints)
+        }
+        val rows = List(maxRow + 1) { r ->
             val rowMap = grid[r]
             List(maxCol + 1) { c -> rowMap?.get(c).orEmpty() }
         }
+        return ParsedWorksheet(rows, cachedFormulaValues, cellAlignments, boldCells, colWidthHints)
     }
 
     private fun buildWorksheetXml(
@@ -264,7 +477,13 @@ object XlsxEngine {
                     when {
                         trimmed.startsWith("=") -> {
                             val formula = xmlEscape(trimmed.substring(1))
-                            val evaluated = FormulaEvaluator.evaluateDisplayValue(trimmed, sheet.rows)
+                            val evaluated = FormulaEvaluator.evaluateDisplayValue(
+                                rawValue = trimmed,
+                                rows = sheet.rows,
+                                rowIndex = rIdx,
+                                colIndex = cIdx,
+                                cachedValues = sheet.cachedFormulaValues
+                            )
                             sb.append("""<c r="$addr"><f>$formula</f>""")
                             evaluated.replace(",", "").toDoubleOrNull()?.let { num ->
                                 sb.append("<v>$num</v>")
